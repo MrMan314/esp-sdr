@@ -53,7 +53,11 @@ int s3_fft2r_sc16_rnd_stage(int16_t *data, int N, int16_t *w, unsigned stage);
 #include "ring_io.h"
 #include "soc/soc.h"
 #include "esp_heap_caps.h"
+#if CONFIG_ESP_SDR_PBUS
+#include "pbus.h"
+#endif
 #if CONFIG_IDF_TARGET_ESP32S3
+#include "hbdec.h"
 #include "hal/cpu_utility_ll.h"
 #include "xt_utils.h"
 #include "esp32s3/rom/ets_sys.h"
@@ -264,16 +268,41 @@ RING_SWITCH static uint32_t find_end(unsigned b, unsigned origin, unsigned write
 #if !CONFIG_IDF_TARGET_ESP32S3
 #define TXQ_SIZE 2048u
 #else
+#if CONFIG_ESP_SDR_PBUS
+#define TXQ_SIZE 16384u /* 15 bus frames */
+#else
 #define TXQ_SIZE 16384u /* 7 frames of 2048 bins, 56 of 256 */
 #endif
-static uint8_t txq[TXQ_SIZE];
+#endif
+#if CONFIG_ESP_SDR_PBUS
+/* The RF ring leaves no SRAM for a longer queue, and the undecimated bus
+ * stream needs one: every transfer costs the bus a few microseconds, so the
+ * frames have to go out many at a time. A bus run extends the queue over
+ * the spectrum accumulator behind it, which only SPEC mode uses. */
+static struct {
+    uint8_t q[TXQ_SIZE];
+    float accum[2][RING_SPEC_NFFT_MAX];
+} txmem __attribute__((aligned(4)));
+#define txq       ((uint8_t *)&txmem)
+#define accum_buf txmem.accum
+_Static_assert(sizeof(txmem) == 2u * TXQ_SIZE, "queue extension");
+_Static_assert(2u * TXQ_SIZE <= PBUS_MAX_BYTES, "a full queue must fit one bus transfer");
+static uint32_t txq_cap = TXQ_SIZE; /* TXQ_SIZE, or twice that in a bus run */
+#else
+static uint8_t txq[TXQ_SIZE] __attribute__((aligned(4)));
+#define txq_cap TXQ_SIZE
+#endif
+#if CONFIG_ESP_SDR_PBUS
+static bool txq_pbus;         /* this run's frames go to the parallel bus */
+static uint32_t pbus_flight;  /* bytes of txq owned by the transfer in progress */
+#endif
 static uint32_t txq_head, txq_tail; /* free-running byte counters */
 _Static_assert((TXQ_SIZE & (TXQ_SIZE - 1u)) == 0, "queue size");
 
 RING_HOT static bool txq_push(const void *data, size_t n) {
-    if (TXQ_SIZE - (txq_head - txq_tail) < n) return false;
+    if (txq_cap - (txq_head - txq_tail) < n) return false;
     const uint8_t *s = data;
-    uint32_t off = txq_head & (TXQ_SIZE - 1u), first = TXQ_SIZE - off;
+    uint32_t off = txq_head & (txq_cap - 1u), first = txq_cap - off;
     if (first > n) first = n;
     memcpy(txq + off, s, first);
     memcpy(txq, s + first, n - first);
@@ -283,6 +312,28 @@ RING_HOT static bool txq_push(const void *data, size_t n) {
 
 /* At most one 64-byte packet per call, never waits. */
 RING_HOT static void txq_pump(void) {
+#if CONFIG_ESP_SDR_PBUS
+    if (txq_pbus) {
+        /* GDMA reads straight from the queue: the tail moves only once the
+         * words have left, so the producer cannot overwrite them. Producers
+         * commit whole frames and everything committed goes out as a single
+         * transfer (two buffers across the wrap), so every transfer starts
+         * and ends on a frame boundary, where the bus's filler words are
+         * legal. */
+        if (pbus_flight) {
+            if (!pbus_idle()) return;
+            txq_tail += pbus_flight;
+            pbus_flight = 0;
+        }
+        uint32_t ready = *(volatile uint32_t *)&txq_head - txq_tail;
+        if (!ready) return;
+        uint32_t at = txq_tail & (txq_cap - 1u), first = txq_cap - at;
+        if (first > ready) first = ready;
+        pbus_start2(txq + at, first, txq, ready - first);
+        pbus_flight = ready;
+        return;
+    }
+#endif
     uint32_t used = *(volatile uint32_t *)&txq_head - txq_tail; /* core 1 pushes too */
     if (!used) return;
     uint32_t off = txq_tail % TXQ_SIZE, n = TXQ_SIZE - off;
@@ -330,7 +381,9 @@ void s3_unpack_iq10_win(const uint32_t *src, int16_t *dst, const int16_t *win2, 
 static int16_t fft_buf[2 * RING_SPEC_NFFT_MAX] __attribute__((aligned(16)));
 /* Indexed by FFT output slot (bit-reversed order); emit maps slot -> bin.
  * mean: float power sum; max-hold: uint32 power per FFT slot (same storage). */
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_ESP_SDR_PBUS
+/* accum_buf[2][RING_SPEC_NFFT_MAX] is part of txmem */
+#elif CONFIG_IDF_TARGET_ESP32S3
 static float accum_buf[2][RING_SPEC_NFFT_MAX]; /* double buffer: core 1 encodes one while filling the other */
 #else
 static float accum_buf[1][RING_SPEC_NFFT_MAX];
@@ -683,6 +736,7 @@ RING_HOT static void unit_done(void) {
  * sample index of the first sample, so the host sees every gap. */
 #define IQS_MAGIC   0x31535149u /* "IQS1" */
 #define IQS_PAYLOAD 1024u
+#define IQS_BITS_SUM 0x80u /* header bits: the check is crc32(header) + sum of payload words */
 #define IQS_CHUNK   512u
 /* heap, not BSS: BSS must end below the RF ring (sram_guard.ld) */
 static uint32_t iqs_cost;
@@ -706,8 +760,9 @@ static struct {
     uint64_t out_index;   /* decimated index of the next output sample */
     uint64_t frame_index; /* decimated index of buf[0] */
     uint32_t fill, frame, lost_pairs;
-    uint8_t flags, gain;
-    uint8_t *out; /* heap: header + payload + CRC */
+    uint8_t flags, gain, run;
+    uint8_t *out; /* heap: header + payload + CRC; the payload is 16-byte aligned */
+    uint32_t sum; /* of the payload words so far (half-band cascade) */
 } iqs;
 static void iqs_flush(void);
 static inline void iqs_put(int32_t i, int32_t q);
@@ -741,6 +796,12 @@ typedef struct {
 } fstage_t;
 static fstage_t fs1, fs2;
 static int16_t *fir_oi, *fir_oq;
+/* Decimation below 64 (parallel bus only: the serial ports are too slow for
+ * it) runs the half-band cascade of hbdec.c instead of the two stages. */
+static bool fir_hb;
+static int16_t hb_consts[32] __attribute__((aligned(16))); /* s3_pack8: bias, ones, -128, 127 */
+static void iqs_put_hb(const int16_t *yi, const int16_t *yq, uint32_t n);
+static uint64_t c1_iq_cycles; /* core 1 time spent in IQ units this run */
 static float fir_i0(float x) {
     float s = 1.0f, t = 1.0f;
     for (int k = 1; k < 30; k++) {
@@ -759,7 +820,9 @@ static float fir_tap(uint32_t i, uint32_t L, float fc) {
 static void *fir_alloc(size_t n) {
     return heap_caps_aligned_alloc(16, n, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
 }
-static bool fstage_init(fstage_t *s, uint32_t D, uint32_t L, uint32_t shift, uint32_t in_max) {
+/* cutoff: -6 dB point as a fraction of the input rate; 0 = 0.5 / D with the
+ * stage-1 design for D 8, L 32. */
+static bool fstage_init(fstage_t *s, uint32_t D, uint32_t L, uint32_t shift, uint32_t in_max, float cutoff) {
     s->D = D;
     s->L = L;
     s->shift = shift;
@@ -768,8 +831,8 @@ static bool fstage_init(fstage_t *s, uint32_t D, uint32_t L, uint32_t shift, uin
     s->wi = fir_alloc(2u * s->cap);
     s->wq = fir_alloc(2u * s->cap);
     if (!s->h || !s->wi || !s->wq) return false;
-    float fc = 0.5f / (float)D, sum = 0.0f;
-    if (D == 8u && L == 32u) {
+    float fc = cutoff > 0.0f ? cutoff : 0.5f / (float)D, sum = 0.0f;
+    if (D == 8u && L == 32u && cutoff <= 0.0f) {
         /* Stage 1: triangle (8-boxcar squared, 15 taps) * 18-tap Kaiser low pass.
          * The triangle puts double zeros on every multiple of fs/8 (2 MHz at
          * 16 MS/s): exactly the bands that alias onto 0 Hz after the 8x
@@ -854,8 +917,71 @@ static inline void fir_c1(const uint32_t *p, uint32_t a, fstage_t *s) {
     s->wq[s->n] = q;
     s->n++;
 }
+/* No decimation: the ring's samples go to the frame as they are (rotated by
+ * fs/4 in mode 2). The packing kernel takes eight samples at a time, so up
+ * to seven wait here for the next call. */
+#define RAW_CHUNK 512u
+static bool fir_raw;
+static int16_t *raw_i, *raw_q; /* RAW_CHUNK + 8 samples, times 64 */
+static uint32_t raw_n;
+static inline void raw_c1(uint32_t w) {
+    int16_t i = (int16_t)(((int32_t)(w << 22) >> 22) * 64), q = (int16_t)(((int32_t)(w << 12) >> 22) * 64);
+    if (fir_rot) switch (raw_n & 3u) { /* z * j^n, as fir_c1() */
+        case 1: {
+            int16_t t = i;
+            i = (int16_t)-q;
+            q = t;
+            break;
+        }
+        case 2:
+            i = (int16_t)-i;
+            q = (int16_t)-q;
+            break;
+        case 3: {
+            int16_t t = i;
+            i = q;
+            q = (int16_t)-t;
+            break;
+        }
+        default:
+            break;
+        }
+    raw_i[raw_n] = i;
+    raw_q[raw_n] = q;
+    raw_n++;
+}
 /* m contiguous ring pairs from position a (no wrap) through both stages. */
 IRAM_ATTR static void fir_feed(const uint32_t *p, uint32_t a, uint32_t m) {
+    while (fir_raw && m) {
+        uint32_t take = RAW_CHUNK - raw_n, done = 0;
+        if (take > m) take = m;
+        while ((raw_n & 7u) && done < take) raw_c1(p[a + done++]);
+        const uint32_t g = (take - done) / 8u;
+        if (g) {
+            s3_unpack_iq10_split(p + a + done, raw_i + raw_n, raw_q + raw_n, g);
+            if (fir_rot) s3_rot_fs4(raw_i + raw_n, raw_q + raw_n, g, fir_rot_masks);
+            raw_n += 8u * g;
+            done += 8u * g;
+        }
+        while (done < take) raw_c1(p[a + done++]);
+        const uint32_t n = raw_n & ~7u;
+        if (n) iqs_put_hb(raw_i, raw_q, n);
+        for (uint32_t k = 0; k < raw_n - n; k++) {
+            raw_i[k] = raw_i[n + k];
+            raw_q[k] = raw_q[n + k];
+        }
+        raw_n -= n;
+        a += take;
+        m -= take;
+    }
+    while (fir_hb && m) {
+        const uint32_t take = m > HBDEC_MAX_PAIRS ? HBDEC_MAX_PAIRS : m;
+        const int16_t *yi, *yq;
+        const uint32_t n = hbdec_run(p + a, take, &yi, &yq);
+        if (n) iqs_put_hb(yi, yq, n);
+        a += take;
+        m -= take;
+    }
     while (m) {
         uint32_t take = m > FIR_CHUNK ? FIR_CHUNK : m, done = 0;
         while ((fs1.n & 7u) && done < take) fir_c1(p, a + done++, &fs1);
@@ -875,10 +1001,23 @@ IRAM_ATTR static void fir_feed(const uint32_t *p, uint32_t a, uint32_t m) {
     }
 }
 static void fir_reset(uint64_t index) {
+    if (fir_raw) {
+        raw_n = 0;
+        return;
+    }
+    if (fir_hb) {
+        hbdec_reset();
+        return;
+    }
     fstage_reset(&fs1, index);
     fstage_reset(&fs2, index / 8u);
 }
 static void fir_free(void) {
+    hbdec_free();
+    fir_hb = fir_raw = false;
+    free(raw_i);
+    free(raw_q);
+    raw_i = raw_q = NULL;
     fstage_free(&fs1);
     fstage_free(&fs2);
     free(fir_oi);
@@ -886,13 +1025,26 @@ static void fir_free(void) {
     fir_oi = fir_oq = NULL;
 }
 static bool fir_setup(uint32_t D) {
+    fir_hb = fir_raw = false;
+    if (D == 1u) {
+        raw_i = fir_alloc(2u * (RAW_CHUNK + 8u));
+        raw_q = fir_alloc(2u * (RAW_CHUNK + 8u));
+        raw_n = 0;
+        fir_hb = fir_raw = raw_i && raw_q; /* fir_hb: frames with the sum check */
+        return fir_raw;
+    }
+    if (D >= 2u && D <= 32u && !(D & (D - 1u))) {
+        if (!hbdec_setup((unsigned)__builtin_ctz(D), fir_rot)) return false;
+        fir_hb = true;
+        return true;
+    }
     if (D < 64u || (D & (D - 1u))) return false;
     uint32_t D2 = D / 8u, L2 = (18u * D2 + 7u) & ~7u;
     if (L2 > 256u) L2 = 256u;
     fir_oi = fir_alloc(2u * 80u);
     fir_oq = fir_alloc(2u * 80u);
-    return fir_oi && fir_oq && fstage_init(&fs1, 8u, 32u, 17u, FIR_CHUNK) &&
-           fstage_init(&fs2, D2, L2, 14u, FIR_CHUNK / 8u);
+    return fir_oi && fir_oq && fstage_init(&fs1, 8u, 32u, 17u, FIR_CHUNK, 0.0f) &&
+           fstage_init(&fs2, D2, L2, 14u, FIR_CHUNK / 8u, 0.0f);
 }
 
 IRAM_ATTR static void iqs_flush(void) {
@@ -902,14 +1054,19 @@ IRAM_ATTR static void iqs_flush(void) {
                       .frame = iqs.frame,
                       .sample_index = iqs.frame_index,
                       .samples = (uint16_t)(iqs.fill / per),
-                      .bits = (uint8_t)iqs.bits,
-                      .flags = iqs.flags,
+                      .bits = (uint8_t)(fir_hb ? iqs.bits | IQS_BITS_SUM : iqs.bits),
+                      .flags = (uint8_t)(iqs.flags | iqs.run),
                       .dec = (uint16_t)iqs.dec,
                       .gain = iqs.gain,
                       .shift = (uint8_t)iqs.shift};
     memcpy(iqs.out, &h, sizeof(h));
     uint32_t len = sizeof(h) + iqs.fill;
-    uint32_t crc = esp_rom_crc32_le(0, iqs.out, len);
+    /* A CRC of the payload costs more than the DSP core has at the rates of
+     * the half-band cascade: there the check is the CRC of the header plus
+     * the sum of the payload's 16-bit words, which the packing kernel
+     * returns for free. */
+    uint32_t crc = fir_hb ? esp_rom_crc32_le(0, iqs.out, sizeof(h)) + iqs.sum : esp_rom_crc32_le(0, iqs.out, len);
+    iqs.sum = 0;
     memcpy(iqs.out + len, &crc, 4);
     if (txq_push(iqs.out, len + 4)) {
         st.res->frames++;
@@ -954,6 +1111,23 @@ IRAM_ATTR static inline void iqs_put(int32_t i, int32_t q) {
     }
     iqs.out_index++;
     if (iqs.fill >= IQS_PAYLOAD) iqs_flush();
+}
+/* n (a multiple of 8) half-band outputs, the ADC sample times 64, to 8-bit
+ * pairs in the frame: the fast path of iqs_put(). */
+IRAM_ATTR static void iqs_put_hb(const int16_t *yi, const int16_t *yq, uint32_t n) {
+    while (n) {
+        uint32_t blocks = (IQS_PAYLOAD - iqs.fill) / 16u;
+        if (blocks > n / 8u) blocks = n / 8u;
+        /* iqs.shift is defined for the FIR's scale, the sample times 32. */
+        iqs.sum += (uint32_t)s3_pack8(yi, yq, iqs.out + sizeof(iqs_header_t) + iqs.fill, blocks, hb_consts,
+                                      iqs.shift + 1u);
+        yi += 8u * blocks;
+        yq += 8u * blocks;
+        n -= 8u * blocks;
+        iqs.fill += 16u * blocks;
+        iqs.out_index += 8u * blocks;
+        if (iqs.fill >= IQS_PAYLOAD) iqs_flush();
+    }
 }
 /* Process up to n pairs of the pending unit; returns true while work remains. */
 /* single-core fallback only (DUAL 0); kept out of IRAM, which is full */
@@ -1442,7 +1616,9 @@ IRAM_ATTR static void c1_iq_unit(const c1_unit_t *u) {
 out:
     if (c1.bank_seq[u->bank] == u->seq) c1.bank_seq[u->bank] = 0; /* bank free */
     MEMW();
-    ld.c1_busy += esp_cpu_get_cycle_count() - tu;
+    const uint32_t spent = esp_cpu_get_cycle_count() - tu;
+    ld.c1_busy += spent;
+    c1_iq_cycles += spent;
 }
 
 IRAM_ATTR void s3_core1_main(void) {
@@ -1540,6 +1716,15 @@ RING_HOT void ring_capture_run(const ring_config_t *cfg, ring_result_t *r) {
     st.cfg = cfg;
     st.res = r;
     txq_head = txq_tail = 0;
+#if CONFIG_ESP_SDR_PBUS
+    txq_pbus = cfg->pbus && cfg->mode == RING_MODE_IQ;
+    txq_cap = txq_pbus ? 2u * TXQ_SIZE : TXQ_SIZE;
+    pbus_flight = 0;
+    if (cfg->pbus && (!txq_pbus || cfg->iq_bits == 4)) { /* whole 16-bit words only */
+        fail(r, RING_FAIL_ARG, 5);
+        return;
+    }
+#endif
     const bool spec = cfg->mode == RING_MODE_SPEC;
     const bool capture = cfg->mode == RING_MODE_CAPTURE;
 #if CONFIG_IDF_TARGET_ESP32S3
@@ -1547,8 +1732,9 @@ RING_HOT void ring_capture_run(const ring_config_t *cfg, ring_result_t *r) {
     if (iq) {
         unsigned d = cfg->iq_dec, l = 0;
         /* Validate before deriving log2: an unbounded shift loop never ends on Xtensa. */
-        if (d < 64u || d > 1024u || (d & (d - 1u)) ||
-            (cfg->iq_bits != 4 && cfg->iq_bits != 8 && cfg->iq_bits != 16) || cfg->iq_shift > 24) {
+        if (((d < 64u || d > 1024u) && !(cfg->pbus && d >= 1u && d <= 32u)) || (d & (d - 1u)) ||
+            (cfg->iq_bits != 4 && cfg->iq_bits != 8 && cfg->iq_bits != 16) || cfg->iq_shift > 24 ||
+            (d < 64u && (cfg->iq_bits != 8 || cfg->iq_shift > 13))) { /* half-band cascade: s3_pack8() */
             fail(r, RING_FAIL_ARG, 2);
             return;
         }
@@ -1559,14 +1745,25 @@ RING_HOT void ring_capture_run(const ring_config_t *cfg, ring_result_t *r) {
         iqs.bits = cfg->iq_bits;
         iqs.shift = cfg->iq_shift;
         fir_rot = cfg->iq_rot;
+        iqs.run = cfg->pbus ? (uint8_t)((cfg->pbus_run & 31u) << 2) : 0;
         iqs.next_pair = ~0ull;
         if (!iqs.out) {
-            iqs.out =
-                heap_caps_malloc(sizeof(iqs_header_t) + IQS_PAYLOAD + 4, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-            if (!iqs.out) {
+            /* Kept for good. 8 bytes in, so that the payload behind the
+             * 24-byte header is 16-byte aligned for s3_pack8(). */
+            uint8_t *base = heap_caps_aligned_alloc(16, 8u + sizeof(iqs_header_t) + IQS_PAYLOAD + 4,
+                                                    MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+            if (!base) {
                 fail(r, RING_FAIL_ARG, 3);
                 return;
             }
+            iqs.out = base + 8;
+        }
+        iqs.sum = 0;
+        for (unsigned k = 0; k < 8u; k++) {
+            hb_consts[k] = (int16_t)(1 << iqs.shift); /* half an output step at shift + 1 */
+            hb_consts[8u + k] = 1;
+            hb_consts[16u + k] = -127; /* symmetric: the bridge negates Q without a special case */
+            hb_consts[24u + k] = 127;
         }
         iqs_cost = 8000u;
         if (!fir_setup(d)) {
@@ -1575,6 +1772,7 @@ RING_HOT void ring_capture_run(const ring_config_t *cfg, ring_result_t *r) {
             return;
         }
         iqs_cyc = iqs_done = 0;
+        c1_iq_cycles = 0;
     }
 #else
     const bool iq = false;
@@ -2010,7 +2208,8 @@ RING_HOT void ring_capture_run(const ring_config_t *cfg, ring_result_t *r) {
         if (iq) {
             iqs_flush();
             r->ffts = iqs.lost_pairs;
-            r->work_max = 0;
+            /* DSP core load, per mille of the run time. */
+            r->work_max = r->elapsed_us ? (uint32_t)(c1_iq_cycles / 240u * 1000u / r->elapsed_us) : 0;
             fir_free();
         }
     } else if (iq) {
@@ -2032,4 +2231,7 @@ RING_HOT void ring_capture_run(const ring_config_t *cfg, ring_result_t *r) {
     /* Drain the queue with a deadline; the host may have stopped reading. */
     int64_t deadline = esp_timer_get_time() + 500000;
     while (txq_head != txq_tail && esp_timer_get_time() < deadline) txq_pump();
+#if CONFIG_ESP_SDR_PBUS
+    txq_pbus = false;
+#endif
 }

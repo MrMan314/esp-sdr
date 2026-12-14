@@ -43,11 +43,17 @@ if(IDF_TARGET STREQUAL "esp32s3" OR IDF_TARGET STREQUAL "esp32c3")
     list(APPEND sources "common/rx_gain_verify.c")
 endif()
 if(IDF_TARGET STREQUAL "esp32s3")
-    list(APPEND sources "common/ring_capture.c" "${target_dir}/s3_fft_rnd.S" "${target_dir}/s3_unpack.S" "${target_dir}/s3_core1.S" "${target_dir}/s3_firdot.S")
+    list(APPEND sources "common/ring_capture.c" "${target_dir}/s3_fft_rnd.S" "${target_dir}/s3_unpack.S" "${target_dir}/s3_core1.S" "${target_dir}/s3_firdot.S"
+         "${target_dir}/s3_hb.S" "${target_dir}/hbdec.c")
     # SPEC-mode FFT; pinned submodule, the component manager stays disabled.
     list(APPEND dependencies esp-dsp)
     list(APPEND fragments "${target_dir}/linker.lf")
     list(APPEND probes SAMPLE_RATE_PROBE FILTER_REGISTER_PROBE S3_RF_PROBE)
+    # Requirements are resolved before sdkconfig is loaded: list them always.
+    list(APPEND dependencies esp_driver_dma esp_hal_dma esp_hal_lcd esp_hal_gpio)
+    if(CONFIG_ESP_SDR_PBUS)
+        list(APPEND sources "${target_dir}/pbus.c")
+    endif()
 elseif(IDF_TARGET STREQUAL "esp32c5" OR IDF_TARGET STREQUAL "esp32c6" OR IDF_TARGET STREQUAL "esp32c61")
     set(receiver "families/c5_c6_c61/receiver.c")
     if(IDF_TARGET STREQUAL "esp32c6" AND FILTER_REGISTER_PROBE)

@@ -8,6 +8,10 @@
 #include "esp_private/esp_gpio_reserve.h"
 #include "soc/soc_caps.h"
 #include "soc/io_mux_reg.h"
+#include "sdkconfig.h"
+#if CONFIG_ESP_SDR_PBUS
+#include "pbus.h"
+#endif
 #if CONFIG_IDF_TARGET_ESP32S2
 #include "soc/usb_pins.h"
 #endif
@@ -49,6 +53,12 @@ static uint64_t excluded_pins(void) {
 #endif
 #if CONFIG_ESP_SDR_UART_ENABLED
     mask |= PIN(CONFIG_ESP_SDR_UART_TX_PIN) | PIN(CONFIG_ESP_SDR_UART_RX_PIN);
+#endif
+#if CONFIG_ESP_SDR_LINK_ENABLED
+    mask |= PIN(CONFIG_ESP_SDR_LINK_TX_PIN) | PIN(CONFIG_ESP_SDR_LINK_RX_PIN);
+#endif
+#if CONFIG_ESP_SDR_PBUS
+    mask |= PBUS_PIN_MASK;
 #endif
     return mask;
 }

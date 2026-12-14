@@ -9,8 +9,13 @@
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
 #include "hal/usb_serial_jtag_ll.h"
 #endif
+#if CONFIG_ESP_SDR_LINK_ENABLED
+#define RING_UART(port) ((port) == BURST_SERIAL_LINK ? &UART1 : &UART0)
+#else
+#define RING_UART(port) (&UART0)
+#endif
 static bool ring_input_available(void) {
-    if (burst_serial_port() == BURST_SERIAL_UART) return uart_ll_get_rxfifo_len(&UART0) > 0;
+    if (BURST_SERIAL_IS_UART(burst_serial_port())) return uart_ll_get_rxfifo_len(RING_UART(burst_serial_port())) > 0;
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
     return usb_serial_jtag_ll_rxfifo_data_available();
 #else
@@ -18,9 +23,9 @@ static bool ring_input_available(void) {
 #endif
 }
 static int ring_read_byte(uint8_t *b) {
-    if (burst_serial_port() == BURST_SERIAL_UART) {
-        if (!uart_ll_get_rxfifo_len(&UART0)) return 0;
-        uart_ll_read_rxfifo(&UART0, b, 1);
+    if (BURST_SERIAL_IS_UART(burst_serial_port())) {
+        if (!uart_ll_get_rxfifo_len(RING_UART(burst_serial_port()))) return 0;
+        uart_ll_read_rxfifo(RING_UART(burst_serial_port()), b, 1);
         return 1;
     }
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
@@ -30,7 +35,8 @@ static int ring_read_byte(uint8_t *b) {
 #endif
 }
 static int ring_write(const uint8_t *p, unsigned n) {
-    if (burst_serial_port() == BURST_SERIAL_UART) return uart_tx_chars(UART_NUM_0, (const char *)p, n);
+    if (BURST_SERIAL_IS_UART(burst_serial_port()))
+        return uart_tx_chars(BURST_SERIAL_UART_NUM(burst_serial_port()), (const char *)p, n);
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
     if (!usb_serial_jtag_ll_txfifo_writable()) return 0;
 #if CONFIG_IDF_TARGET_ESP32S3

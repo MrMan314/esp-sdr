@@ -54,4 +54,36 @@ menu "ESP-SDR transport"
         default 12 if IDF_TARGET_ESP32C5
         default 44
 
+    config ESP_SDR_PBUS
+        bool "ESP32-S3 parallel sample bus (LCD_CAM) with UART control link"
+        depends on IDF_TARGET_ESP32S3
+        default n
+        select ESP_SDR_LINK_ENABLED
+        help
+            Stream continuous I/Q over a 16-bit parallel bus to a companion
+            chip (ESP32-P4 PARLIO) and accept the burst protocol on a second
+            UART. See docs/pbus.md for the pin map.
+
+    config ESP_SDR_LINK_ENABLED
+        bool
+        default n
+
+    config ESP_SDR_LINK_BAUD
+        int "Companion link UART1 baud rate"
+        depends on ESP_SDR_LINK_ENABLED
+        range 9600 2000000
+        default 115200
+
+    config ESP_SDR_LINK_TX_PIN
+        int "Companion link UART1 TX GPIO"
+        depends on ESP_SDR_LINK_ENABLED
+        range 0 48
+        default 21
+
+    config ESP_SDR_LINK_RX_PIN
+        int "Companion link UART1 RX GPIO"
+        depends on ESP_SDR_LINK_ENABLED
+        range 0 48
+        default 47
+
 endmenu

@@ -3,7 +3,24 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-typedef enum { BURST_SERIAL_USB, BURST_SERIAL_UART, BURST_SERIAL_COUNT } burst_serial_port_t;
+#include "sdkconfig.h"
+
+/* LINK is a second UART for a companion chip (CONFIG_ESP_SDR_LINK_ENABLED). */
+typedef enum {
+    BURST_SERIAL_USB,
+    BURST_SERIAL_UART,
+#if CONFIG_ESP_SDR_LINK_ENABLED
+    BURST_SERIAL_LINK,
+#endif
+    BURST_SERIAL_COUNT
+} burst_serial_port_t;
+#if CONFIG_ESP_SDR_LINK_ENABLED
+#define BURST_SERIAL_IS_UART(port) ((port) != BURST_SERIAL_USB)
+#define BURST_SERIAL_UART_NUM(port) ((port) == BURST_SERIAL_LINK ? 1 : 0)
+#else
+#define BURST_SERIAL_IS_UART(port) ((port) == BURST_SERIAL_UART)
+#define BURST_SERIAL_UART_NUM(port) 0
+#endif
 
 void burst_serial_init(void);
 /* 1: complete line, -1: overlong line, 0: idle. Each port has its own parser.
@@ -14,6 +31,9 @@ int burst_serial_poll_line(char *line, size_t capacity);
 burst_serial_port_t burst_serial_port(void);
 unsigned burst_serial_baud(void);
 bool burst_serial_send(const void *data, size_t size);
+/* Wait until a reply on the link UART has left the transmitter. A capture
+ * that starts while characters are still going out damages them. */
+void burst_serial_drain(void);
 /* Write only what fits now; never wait for the transport. */
 size_t burst_serial_try_send(const void *data, size_t size);
 

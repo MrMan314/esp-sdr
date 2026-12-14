@@ -63,6 +63,8 @@ typedef struct {
     unsigned iq_bits;         /* IQ: 4, 8 or 16 bits per component */
     unsigned iq_shift;        /* IQ: rounding right shift of the FIR output (10-bit sample * 32) */
     bool iq_rot;              /* IQ: shift by +fs/4 before the FIR (LO tuned fs/4 below) */
+    bool pbus;                /* IQ: frames leave on the parallel bus (S3, CONFIG_ESP_SDR_PBUS) */
+    unsigned pbus_run;        /* IQ on the bus: run number 0..31, sent in flag bits 2..6 */
 } ring_config_t;
 
 typedef struct {

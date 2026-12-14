@@ -1,0 +1,4 @@
+# Added to sdkconfig.defaults.esp32s3 for the parallel-bus build (docs/pbus.md):
+#   -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.esp32s3;sdkconfig.defaults.esp32s3-pbus"
+CONFIG_ESP_SDR_PBUS=y
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

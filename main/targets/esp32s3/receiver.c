@@ -27,6 +27,10 @@
 #include "rx_lo.h"
 #include "esp_rom_sys.h"
 #include "ring_capture.h"
+#if CONFIG_ESP_SDR_PBUS
+#include "pbus.h"
+#include "hbdec.h"
+#endif
 
 /* Vendor S3 adctrig uses the 64 KiB aperture at 0x3fcd0000 (MAC_DUMP_USAGE=4).
  * The continuous ring also uses the two banks below it. Keep all three, in
@@ -388,12 +392,18 @@ static bool ring_command(const char *line) {
         }
         snprintf(start_reply, sizeof(start_reply), "SPEC %u %u %u %u\n", nfft, ring_capture_rate_hz(rate),
                  RING_THRESHOLD, frequency_mhz);
-    } else if (!strncmp(line, "IQS ", 4)) {
+    } else if (!strncmp(line, "IQS ", 4) || !strncmp(line, "PIQ ", 4)) {
+        /* PIQ: the same stream, sent as IQS1 frames on the parallel bus
+         * (docs/pbus.md); accepted from any command port. */
+        const bool bus = line[0] == 'P';
+#if !CONFIG_ESP_SDR_PBUS
+        if (bus) return false;
+#endif
         /* IQS ms dec bits rate [shift] [mode]: continuous decimated IQ (IQS1 frames).
          * mode 0: FIR at 0 Hz IF; mode 2: +fs/4 shift first (LO tuned fs/4 below).
          * Default shift scales the 15-bit FIR output to the requested bits. */
-        unsigned f[6];
-        int kk = burst_parse_uints(line + 4, f, 6);
+        unsigned f[7];
+        int kk = burst_parse_uints(line + 4, f, bus ? 7 : 6);
         if (kk < 4) {
             reply("ERR args\n");
             return true;
@@ -412,12 +422,13 @@ static bool ring_command(const char *line) {
             reply("ERR rate\n");
             return true;
         }
-        if (!usb) {
+        if (!usb && !bus) {
             reply("ERR transport\n");
             return true;
         }
-        if (stride < 64 || stride > 1024 || (stride & (stride - 1)) ||
-            (nfft != 4 && nfft != 8 && nfft != 16) || upf > 24 || ms > 86400000u) {
+        if (((stride < 64 || stride > 1024) && !(bus && stride >= 1 && stride <= 32 && nfft == 8 && upf <= 13)) ||
+            (stride & (stride - 1)) ||
+            (nfft != 4 && nfft != 8 && nfft != 16) || (bus && nfft == 4) || upf > 24 || ms > 86400000u) {
             reply("ERR args\n");
             return true;
         }
@@ -431,6 +442,21 @@ static bool ring_command(const char *line) {
         tag = "IQSEND";
         snprintf(start_reply, sizeof(start_reply), "IQS %u %u %u %u %u %u\n", ring_capture_rate_hz(rate),
                  stride, nfft, upf, mode, frequency_mhz);
+#if CONFIG_ESP_SDR_PBUS
+        if (bus) {
+            if (kk >= 7 && f[6] > 31) {
+                reply("ERR args\n");
+                return true;
+            }
+            c.pbus = true;
+            c.pbus_run = kk >= 7 ? f[6] : 0;
+            tag = "PIQEND";
+            snprintf(start_reply, sizeof(start_reply), "PIQ %u %u %u %u %u %u %u\n", ring_capture_rate_hz(rate),
+                     stride, nfft, upf, mode, frequency_mhz, pbus_clock());
+            pbus_enable(true);
+            (void)pbus_flush(64);
+        }
+#endif
     } else
         return false;
     ring_result_t r;
@@ -439,7 +465,10 @@ static bool ring_command(const char *line) {
         reply("ERR gain\n");
         return true;
     }
-    if (start_reply[0]) reply(start_reply);
+    if (start_reply[0]) {
+        reply(start_reply);
+        burst_serial_drain();
+    }
     rx_filter_apply();
     ring_capture_run(&c, &r);
     rx_filter_restore();
@@ -463,6 +492,15 @@ static void handle_command(char *line) {
 #endif
     if (limits_command(line)) return;
     if (gain_command(line)) return;
+#if CONFIG_ESP_SDR_PBUS
+    if (!strcmp(line, "PHBTEST")) {
+        char h[200];
+        hbdec_selftest(h, sizeof(h));
+        reply(h);
+        return;
+    }
+    if (pbus_command(line)) return;
+#endif
     if (ring_command(line)) return;
     if (burst_common_command(line)) return;
     unsigned n;
@@ -472,6 +510,9 @@ static void handle_command(char *line) {
         reply("CAPS VERSION GPIO UARTBAUD RXLIMITS SERIALLEASE "
 #if CONFIG_ESP_SDR_UART_ENABLED
               "DUALSERIAL "
+#endif
+#if CONFIG_ESP_SDR_PBUS
+              "PBUS "
 #endif
               "TUNEEXT RX40 RX16 LPFANA GAIN HWAGC IQ8 RING SPEC SPECN SPECCAPS SPECSTAT DCT\n");
     } else if (sscanf(line, "BANDWIDTH %u %c", &n, &extra) == 1 &&
@@ -535,6 +576,9 @@ void app_main(void) {
     (void)usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
     ESP_ERROR_CHECK(usb_serial_jtag_driver_uninstall());
     burst_serial_init();
+#if CONFIG_ESP_SDR_PBUS
+    (void)pbus_init();
+#endif
     ring_capture_init();
     burst_serial_serve(handle_command);
 }

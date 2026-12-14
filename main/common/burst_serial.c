@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+#include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_attr.h"
 #include "esp_check.h"
@@ -95,6 +96,24 @@ void burst_serial_init(void) {
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 8192, 0, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_flush_input(UART_NUM_0));
 #endif
+#if CONFIG_ESP_SDR_LINK_ENABLED
+    const uart_config_t link = {
+        .baud_rate = CONFIG_ESP_SDR_LINK_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    ESP_ERROR_CHECK(uart_param_config(UART_NUM_1, &link));
+    ESP_ERROR_CHECK(uart_set_pin(UART_NUM_1, CONFIG_ESP_SDR_LINK_TX_PIN, CONFIG_ESP_SDR_LINK_RX_PIN,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    /* The peer may be unpowered or resetting: an idle-high pull keeps a
+     * floating RX line from producing break characters. */
+    ESP_ERROR_CHECK(gpio_set_pull_mode(CONFIG_ESP_SDR_LINK_RX_PIN, GPIO_PULLUP_ONLY));
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, 1024, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_flush_input(UART_NUM_1));
+#endif
     burst_gpio_init();
 }
 
@@ -102,10 +121,16 @@ burst_serial_port_t burst_serial_port(void) {
     return active_port;
 }
 unsigned burst_serial_baud(void) {
+#if CONFIG_ESP_SDR_LINK_ENABLED
+    if (active_port == BURST_SERIAL_LINK) return CONFIG_ESP_SDR_LINK_BAUD;
+#endif
     return active_port == BURST_SERIAL_UART ? uart_baud : 0;
 }
 
 static int read_port(burst_serial_port_t port, void *buffer, size_t size) {
+#if CONFIG_ESP_SDR_LINK_ENABLED
+    if (port == BURST_SERIAL_LINK) return uart_read_bytes(UART_NUM_1, buffer, size, 0);
+#endif
     if (port == BURST_SERIAL_UART) {
 #if CONFIG_ESP_SDR_UART_ENABLED
         return uart_read_bytes(UART_NUM_0, buffer, size, 0);
@@ -174,7 +199,7 @@ static int64_t transfer_deadline(size_t size) {
     /* 8N1 needs ten wire bits per byte. Leave two seconds for host scheduling,
      * including full frames at a deliberately reduced UART baud rate. */
     int64_t timeout =
-        active_port == BURST_SERIAL_UART ? 2000000 + (int64_t)size * 10000000 / uart_baud : 3000000;
+        BURST_SERIAL_IS_UART(active_port) ? 2000000 + (int64_t)size * 10000000 / burst_serial_baud() : 3000000;
     return esp_timer_get_time() + timeout;
 }
 
@@ -186,8 +211,9 @@ size_t burst_serial_try_send(const void *data, size_t size) {
     size_t done = 0;
     while (done < size) {
         int sent = 0;
-        if (active_port == BURST_SERIAL_UART) {
-            sent = uart_tx_chars(UART_NUM_0, (const char *)p + done, size - done > 128 ? 128 : size - done);
+        if (BURST_SERIAL_IS_UART(active_port)) {
+            sent = uart_tx_chars(BURST_SERIAL_UART_NUM(active_port), (const char *)p + done,
+                                 size - done > 128 ? 128 : size - done);
         } else {
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
             if (!usb_serial_jtag_ll_txfifo_writable()) break;
@@ -203,6 +229,12 @@ size_t burst_serial_try_send(const void *data, size_t size) {
     return done;
 }
 
+void burst_serial_drain(void) {
+#if CONFIG_ESP_SDR_LINK_ENABLED
+    if (active_port == BURST_SERIAL_LINK) (void)uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(200));
+#endif
+}
+
 bool IRAM_ATTR burst_serial_send(const void *data, size_t size) {
     const uint8_t *p = data;
     size_t original = size;
@@ -210,8 +242,8 @@ bool IRAM_ATTR burst_serial_send(const void *data, size_t size) {
     while (size) {
         if (esp_timer_get_time() >= deadline) return false;
         int sent;
-        if (active_port == BURST_SERIAL_UART) {
-            sent = uart_tx_chars(UART_NUM_0, (const char *)p, size > 128 ? 128 : size);
+        if (BURST_SERIAL_IS_UART(active_port)) {
+            sent = uart_tx_chars(BURST_SERIAL_UART_NUM(active_port), (const char *)p, size > 128 ? 128 : size);
             if (sent < 0) return false;
             if (!sent) vTaskDelay(1);
         } else {

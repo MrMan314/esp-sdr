@@ -24,7 +24,10 @@ static bool burst_common_command(char *line) {
     if (!strcmp(line, "TRANSPORT?")) {
         char answer[64];
         snprintf(answer, sizeof(answer), "TRANSPORT %s %u\n",
-                 burst_serial_port() == BURST_SERIAL_UART ? "UART" : "USB", burst_serial_baud());
+                 burst_serial_port() == BURST_SERIAL_UART ? "UART"
+                 : burst_serial_port() == BURST_SERIAL_USB ? "USB"
+                                                            : "LINK",
+                 burst_serial_baud());
         reply(answer);
     } else if (sscanf(line, "SYNC %" SCNu64 " %c", &nonce, &extra) == 1) {
         char answer[48];
