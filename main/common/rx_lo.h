@@ -12,8 +12,12 @@ typedef struct {
     bool alternate;
 } rx_lo_plan_t;
 
+/* Lowest receive LO that uses plan B. 1842 keeps the PLL inside its qualified
+ * envelope; a target may lower it at run time to explore the PLL below 2210 MHz. */
+static unsigned rx_lo_alt_min = 1842;
+
 static inline rx_lo_plan_t rx_lo_plan(unsigned mhz) {
-    bool alternate = mhz >= 1842 && mhz < 2210;
+    bool alternate = mhz >= rx_lo_alt_min && mhz < 2210;
     unsigned khz = mhz * (alternate ? 1200u : 1000u);
     return (rx_lo_plan_t){khz / 1000u, (int)(khz % 1000u), alternate};
 }

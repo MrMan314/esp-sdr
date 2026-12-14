@@ -65,7 +65,8 @@ static void s3_tune(unsigned mhz) {
     bool channel = !s3_fofs && ((mhz >= 2412 && mhz <= 2472 && (mhz - 2412) % 5 == 0) || mhz == 2484);
     rx_lo_select(false);
     set_chanfreq(channel ? mhz : 2412, 0);
-    if (!channel) set_rf_freq_offset(0, plan.mhz, plan.offset_khz + s3_fofs);
+    /* FOFS names the receive LO: plan B divides the PLL by 6/5, so the PLL moves 6/5 as far. */
+    if (!channel) set_rf_freq_offset(0, plan.mhz, plan.offset_khz + (plan.alternate ? s3_fofs * 6 / 5 : s3_fofs));
 }
 
 #define S3_FREQ_MIN RX_FREQ_MIN
@@ -264,6 +265,26 @@ static bool ring_command(const char *line) {
                  (unsigned)ring_capture_dual_active() * (ring_capture_assist ? 1u : 2u),
                  (unsigned)ring_capture_core1_alive());
         reply(h);
+        return true;
+    }
+    if (!strcmp(line, "LOMIN?")) {
+        char h[32];
+        snprintf(h, sizeof(h), "LOMIN %u\n", rx_lo_alt_min);
+        reply(h);
+        return true;
+    }
+    if (!strncmp(line, "LOMIN ", 6)) {
+        /* Lowest LO tuned through the divided (PLL x 5/6) plan. Below 1842 MHz the
+         * PLL runs under its qualified 2210 MHz floor and may not lock. */
+        int mhz;
+        if (!burst_parse_int(line + 6, 1000, 2210, &mhz)) {
+            reply("ERR args\n");
+            return true;
+        }
+        rx_lo_alt_min = (unsigned)mhz;
+        rx_ready = false;
+        prepare_rx();
+        reply("OK\n");
         return true;
     }
     if (!strncmp(line, "FOFS ", 5)) {
